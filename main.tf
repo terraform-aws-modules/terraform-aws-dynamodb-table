@@ -1,164 +1,119 @@
 locals {
-  dynamodb_table_arn = try(aws_dynamodb_table.this[0].arn, aws_dynamodb_table.autoscaled[0].arn, aws_dynamodb_table.autoscaled_gsi_ignore[0].arn, "")
+  provisioned = var.billing_mode == "PROVISIONED"
+
+  # `this` and `autoscaled` differ only in lifecycle: ignore_changes cannot be conditional
+  table = one(concat(aws_dynamodb_table.this, aws_dynamodb_table.autoscaled))
+
+  local_secondary_indexes = { for k, v in var.local_secondary_indexes : k => merge(v, { name = coalesce(v.name, k) }) }
+
+  # The table only declares attributes for its own keys; global secondary index keys belong to the index
+  table_key_names  = compact(concat([var.hash_key, var.range_key], values(local.local_secondary_indexes)[*].range_key))
+  table_attributes = { for name, type in var.attributes : name => type if contains(local.table_key_names, name) }
+
+  restore_gsi_valid = length(var.global_secondary_indexes) == 0 || alltrue([for v in [var.restore_backup_arn, var.restore_source_name, var.restore_source_table_arn] : v == null])
+
+  replica_modes_strong = length([for r in values(var.replicas) : r if r.consistency_mode == "STRONG"])
+  mrsc_valid = (
+    var.global_table_witness == null && local.replica_modes_strong == 0 ||
+    var.global_table_witness != null && length(var.replicas) == 1 && local.replica_modes_strong == 1 ||
+    var.global_table_witness == null && length(var.replicas) == 2 && local.replica_modes_strong == 2
+  )
+
+  # Replicas of a PROVISIONED table are only accepted when the write capacity of the table and of every index is autoscaled
+  index_writes_autoscaled = alltrue([for v in local.global_secondary_indexes : v.autoscaled && try(v.autoscaling.write, null) != null])
+  replica_capacity_valid  = length(var.replicas) == 0 || !local.provisioned || (local.autoscaling_write != null && local.index_writes_autoscaled)
+
+  # An index's own autoscaling needs the table's
+  gsi_autoscaling_valid = var.autoscaling.enabled || alltrue([for v in var.global_secondary_indexes : !try(v.autoscaling.enabled, false)])
+
+  # Eventually consistent replicas need a stream with both item images; DynamoDB turns one on otherwise
+  replica_stream_valid = length(var.replicas) == 0 || local.replica_modes_strong > 0 || (var.stream_enabled && var.stream_view_type == "NEW_AND_OLD_IMAGES")
+
+  stream_policy_valid = var.stream_enabled || (var.stream_resource_policy_statements == null && length(var.source_stream_resource_policy_documents) == 0 && length(var.override_stream_resource_policy_documents) == 0)
+}
+
+moved {
+  from = aws_dynamodb_table.autoscaled_gsi_ignore
+  to   = aws_dynamodb_table.autoscaled
 }
 
 resource "aws_dynamodb_table" "this" {
-  count = var.create_table && !var.autoscaling_enabled ? 1 : 0
+  count = var.create && !var.autoscaling.enabled ? 1 : 0
 
   name                        = var.name
   billing_mode                = var.billing_mode
   hash_key                    = var.hash_key
   range_key                   = var.range_key
-  read_capacity               = var.read_capacity
-  write_capacity              = var.write_capacity
+  read_capacity               = local.provisioned ? var.read_capacity : null
+  write_capacity              = local.provisioned ? var.write_capacity : null
   stream_enabled              = var.stream_enabled
   stream_view_type            = var.stream_view_type
   table_class                 = var.table_class
   deletion_protection_enabled = var.deletion_protection_enabled
   region                      = var.region
+  restore_backup_arn          = var.restore_backup_arn
   restore_date_time           = var.restore_date_time
   restore_source_name         = var.restore_source_name
   restore_source_table_arn    = var.restore_source_table_arn
   restore_to_latest_time      = var.restore_to_latest_time
 
-  ttl {
-    enabled        = var.ttl_enabled
-    attribute_name = var.ttl_attribute_name
+  dynamic "ttl" {
+    for_each = var.ttl != null ? [var.ttl] : []
+
+    content {
+      enabled        = ttl.value.enabled
+      attribute_name = ttl.value.attribute_name
+    }
   }
 
-  point_in_time_recovery {
-    enabled                 = var.point_in_time_recovery_enabled
-    recovery_period_in_days = var.point_in_time_recovery_period_in_days
+  dynamic "point_in_time_recovery" {
+    for_each = var.point_in_time_recovery != null ? [var.point_in_time_recovery] : []
+
+    content {
+      enabled                 = point_in_time_recovery.value.enabled
+      recovery_period_in_days = point_in_time_recovery.value.recovery_period_in_days
+    }
+  }
+
+  dynamic "server_side_encryption" {
+    for_each = var.server_side_encryption != null ? [var.server_side_encryption] : []
+
+    content {
+      enabled     = server_side_encryption.value.enabled
+      kms_key_arn = server_side_encryption.value.kms_key_arn
+    }
   }
 
   dynamic "attribute" {
-    for_each = var.attributes
+    for_each = local.table_attributes
 
     content {
-      name = attribute.value.name
-      type = attribute.value.type
+      name = attribute.key
+      type = attribute.value
     }
   }
 
   dynamic "local_secondary_index" {
-    for_each = var.local_secondary_indexes
+    for_each = local.local_secondary_indexes
 
     content {
       name               = local_secondary_index.value.name
       range_key          = local_secondary_index.value.range_key
       projection_type    = local_secondary_index.value.projection_type
-      non_key_attributes = lookup(local_secondary_index.value, "non_key_attributes", null)
-    }
-  }
-
-  dynamic "global_secondary_index" {
-    for_each = var.global_secondary_indexes
-
-    content {
-      name = global_secondary_index.value.name
-
-      key_schema {
-        attribute_name = global_secondary_index.value.hash_key
-        key_type       = "HASH"
-      }
-
-      dynamic "key_schema" {
-        for_each = compact([lookup(global_secondary_index.value, "range_key", null)])
-
-        content {
-          attribute_name = key_schema.value
-          key_type       = "RANGE"
-        }
-      }
-      projection_type    = global_secondary_index.value.projection_type
-      read_capacity      = lookup(global_secondary_index.value, "read_capacity", null)
-      write_capacity     = lookup(global_secondary_index.value, "write_capacity", null)
-      non_key_attributes = lookup(global_secondary_index.value, "non_key_attributes", null)
-
-      dynamic "on_demand_throughput" {
-        for_each = try([global_secondary_index.value.on_demand_throughput], [])
-
-        content {
-          max_read_request_units  = try(on_demand_throughput.value.max_read_request_units, null)
-          max_write_request_units = try(on_demand_throughput.value.max_write_request_units, null)
-        }
-      }
-
-      dynamic "warm_throughput" {
-        for_each = try([global_secondary_index.value.warm_throughput], [])
-
-        content {
-          read_units_per_second  = try(warm_throughput.value.read_units_per_second, null)
-          write_units_per_second = try(warm_throughput.value.write_units_per_second, null)
-        }
-      }
+      non_key_attributes = local_secondary_index.value.non_key_attributes
     }
   }
 
   dynamic "replica" {
-    for_each = var.replica_regions
+    for_each = var.replicas
 
     content {
-      region_name                 = replica.value.region_name
-      kms_key_arn                 = lookup(replica.value, "kms_key_arn", null)
-      propagate_tags              = lookup(replica.value, "propagate_tags", null)
-      point_in_time_recovery      = lookup(replica.value, "point_in_time_recovery", null)
-      deletion_protection_enabled = lookup(replica.value, "deletion_protection_enabled", null)
-      consistency_mode            = try(replica.value.consistency_mode, null)
-    }
-  }
-
-  server_side_encryption {
-    enabled     = var.server_side_encryption_enabled
-    kms_key_arn = var.server_side_encryption_kms_key_arn
-  }
-
-  dynamic "import_table" {
-    for_each = length(var.import_table) > 0 ? [var.import_table] : []
-
-    content {
-      input_format           = import_table.value.input_format
-      input_compression_type = try(import_table.value.input_compression_type, null)
-
-      dynamic "input_format_options" {
-        for_each = try([import_table.value.input_format_options], [])
-
-        content {
-
-          dynamic "csv" {
-            for_each = try([input_format_options.value.csv], [])
-
-            content {
-              delimiter   = try(csv.value.delimiter, null)
-              header_list = try(csv.value.header_list, null)
-            }
-          }
-        }
-      }
-
-      s3_bucket_source {
-        bucket       = import_table.value.bucket
-        bucket_owner = try(import_table.value.bucket_owner, null)
-        key_prefix   = try(import_table.value.key_prefix, null)
-      }
-    }
-  }
-
-  dynamic "on_demand_throughput" {
-    for_each = length(var.on_demand_throughput) > 0 ? [var.on_demand_throughput] : []
-
-    content {
-      max_read_request_units  = try(on_demand_throughput.value.max_read_request_units, null)
-      max_write_request_units = try(on_demand_throughput.value.max_write_request_units, null)
-    }
-  }
-
-  dynamic "warm_throughput" {
-    for_each = length(var.warm_throughput) > 0 ? [var.warm_throughput] : []
-
-    content {
-      read_units_per_second  = try(warm_throughput.value.read_units_per_second, null)
-      write_units_per_second = try(warm_throughput.value.write_units_per_second, null)
+      region_name                 = replica.key
+      kms_key_arn                 = replica.value.kms_key_arn
+      propagate_tags              = replica.value.propagate_tags
+      point_in_time_recovery      = replica.value.point_in_time_recovery
+      deletion_protection_enabled = replica.value.deletion_protection_enabled
+      consistency_mode            = replica.value.consistency_mode
     }
   }
 
@@ -170,177 +125,61 @@ resource "aws_dynamodb_table" "this" {
     }
   }
 
-  tags = merge(
-    var.tags,
-    {
-      "Name" = format("%s", var.name)
-    },
-  )
-
-  timeouts {
-    create = lookup(var.timeouts, "create", null)
-    delete = lookup(var.timeouts, "delete", null)
-    update = lookup(var.timeouts, "update", null)
-  }
-}
-
-resource "aws_dynamodb_table" "autoscaled" {
-  count = var.create_table && var.autoscaling_enabled && !var.ignore_changes_global_secondary_index ? 1 : 0
-
-  name                        = var.name
-  billing_mode                = var.billing_mode
-  hash_key                    = var.hash_key
-  range_key                   = var.range_key
-  read_capacity               = var.read_capacity
-  write_capacity              = var.write_capacity
-  stream_enabled              = var.stream_enabled
-  stream_view_type            = var.stream_view_type
-  table_class                 = var.table_class
-  deletion_protection_enabled = var.deletion_protection_enabled
-  region                      = var.region
-  restore_date_time           = var.restore_date_time
-  restore_source_name         = var.restore_source_name
-  restore_source_table_arn    = var.restore_source_table_arn
-  restore_to_latest_time      = var.restore_to_latest_time
-
-  ttl {
-    enabled        = var.ttl_enabled
-    attribute_name = var.ttl_attribute_name
-  }
-
-  point_in_time_recovery {
-    enabled                 = var.point_in_time_recovery_enabled
-    recovery_period_in_days = var.point_in_time_recovery_period_in_days
-  }
-
-  dynamic "attribute" {
-    for_each = var.attributes
-
-    content {
-      name = attribute.value.name
-      type = attribute.value.type
-    }
-  }
-
-  dynamic "local_secondary_index" {
-    for_each = var.local_secondary_indexes
-
-    content {
-      name               = local_secondary_index.value.name
-      range_key          = local_secondary_index.value.range_key
-      projection_type    = local_secondary_index.value.projection_type
-      non_key_attributes = lookup(local_secondary_index.value, "non_key_attributes", null)
-    }
-  }
-
-  dynamic "global_secondary_index" {
-    for_each = var.global_secondary_indexes
-
-    content {
-      name = global_secondary_index.value.name
-
-      key_schema {
-        attribute_name = global_secondary_index.value.hash_key
-        key_type       = "HASH"
-      }
-
-      dynamic "key_schema" {
-        for_each = compact([lookup(global_secondary_index.value, "range_key", null)])
-
-        content {
-          attribute_name = key_schema.value
-          key_type       = "RANGE"
-        }
-      }
-      projection_type    = global_secondary_index.value.projection_type
-      read_capacity      = lookup(global_secondary_index.value, "read_capacity", null)
-      write_capacity     = lookup(global_secondary_index.value, "write_capacity", null)
-      non_key_attributes = lookup(global_secondary_index.value, "non_key_attributes", null)
-
-      dynamic "on_demand_throughput" {
-        for_each = try([global_secondary_index.value.on_demand_throughput], [])
-
-        content {
-          max_read_request_units  = try(on_demand_throughput.value.max_read_request_units, null)
-          max_write_request_units = try(on_demand_throughput.value.max_write_request_units, null)
-        }
-      }
-
-      dynamic "warm_throughput" {
-        for_each = try([global_secondary_index.value.warm_throughput], [])
-
-        content {
-          read_units_per_second  = try(warm_throughput.value.read_units_per_second, null)
-          write_units_per_second = try(warm_throughput.value.write_units_per_second, null)
-        }
-      }
-    }
-  }
-
-  dynamic "replica" {
-    for_each = var.replica_regions
-
-    content {
-      region_name                 = replica.value.region_name
-      kms_key_arn                 = lookup(replica.value, "kms_key_arn", null)
-      propagate_tags              = lookup(replica.value, "propagate_tags", null)
-      point_in_time_recovery      = lookup(replica.value, "point_in_time_recovery", null)
-      deletion_protection_enabled = lookup(replica.value, "deletion_protection_enabled", null)
-      consistency_mode            = try(replica.value.consistency_mode, null)
-    }
-  }
-
-  server_side_encryption {
-    enabled     = var.server_side_encryption_enabled
-    kms_key_arn = var.server_side_encryption_kms_key_arn
-  }
-
   dynamic "import_table" {
-    for_each = length(var.import_table) > 0 ? [var.import_table] : []
+    for_each = var.import_table != null ? [var.import_table] : []
 
     content {
       input_format           = import_table.value.input_format
-      input_compression_type = try(import_table.value.input_compression_type, null)
+      input_compression_type = import_table.value.input_compression_type
 
       dynamic "input_format_options" {
-        for_each = try([import_table.value.input_format_options], [])
+        for_each = import_table.value.input_format_options != null ? [import_table.value.input_format_options] : []
 
         content {
-
           dynamic "csv" {
-            for_each = try([input_format_options.value.csv], [])
+            for_each = input_format_options.value.csv != null ? [input_format_options.value.csv] : []
 
             content {
-              delimiter   = try(csv.value.delimiter, null)
-              header_list = try(csv.value.header_list, null)
+              delimiter   = csv.value.delimiter
+              header_list = csv.value.header_list
             }
           }
         }
       }
 
       s3_bucket_source {
-        bucket       = import_table.value.bucket
-        bucket_owner = try(import_table.value.bucket_owner, null)
-        key_prefix   = try(import_table.value.key_prefix, null)
+        bucket       = import_table.value.s3_bucket_source.bucket
+        bucket_owner = import_table.value.s3_bucket_source.bucket_owner
+        key_prefix   = import_table.value.s3_bucket_source.key_prefix
       }
     }
   }
 
   dynamic "on_demand_throughput" {
-    for_each = length(var.on_demand_throughput) > 0 ? [var.on_demand_throughput] : []
+    for_each = var.on_demand_throughput != null ? [var.on_demand_throughput] : []
 
     content {
-      max_read_request_units  = try(on_demand_throughput.value.max_read_request_units, null)
-      max_write_request_units = try(on_demand_throughput.value.max_write_request_units, null)
+      max_read_request_units  = on_demand_throughput.value.max_read_request_units
+      max_write_request_units = on_demand_throughput.value.max_write_request_units
     }
   }
 
   dynamic "warm_throughput" {
-    for_each = length(var.warm_throughput) > 0 ? [var.warm_throughput] : []
+    for_each = var.warm_throughput != null ? [var.warm_throughput] : []
 
     content {
-      read_units_per_second  = try(warm_throughput.value.read_units_per_second, null)
-      write_units_per_second = try(warm_throughput.value.write_units_per_second, null)
+      read_units_per_second  = warm_throughput.value.read_units_per_second
+      write_units_per_second = warm_throughput.value.write_units_per_second
+    }
+  }
+
+  dynamic "timeouts" {
+    for_each = var.timeouts != null ? [var.timeouts] : []
+
+    content {
+      create = timeouts.value.create
+      update = timeouts.value.update
+      delete = timeouts.value.delete
     }
   }
 
@@ -351,108 +190,188 @@ resource "aws_dynamodb_table" "autoscaled" {
     },
   )
 
-  timeouts {
-    create = lookup(var.timeouts, "create", null)
-    delete = lookup(var.timeouts, "delete", null)
-    update = lookup(var.timeouts, "update", null)
-  }
-
   lifecycle {
-    ignore_changes = [read_capacity, write_capacity]
+    precondition {
+      condition     = !local.provisioned || (var.read_capacity != null && var.write_capacity != null)
+      error_message = "read_capacity and write_capacity are required when billing_mode is PROVISIONED."
+    }
+
+    precondition {
+      condition     = local.restore_gsi_valid
+      error_message = "global_secondary_indexes must be empty when a restore_* input is set: a restored table brings back the source table's indexes. Adopt them after the restore."
+    }
+
+    precondition {
+      condition     = local.mrsc_valid
+      error_message = "Multi-Region Strong Consistency requires either two replicas, or one replica and global_table_witness, all with consistency_mode STRONG. global_table_witness requires exactly one STRONG replica."
+    }
+
+    precondition {
+      condition     = local.replica_capacity_valid
+      error_message = "Replicas on a PROVISIONED table require autoscaling.enabled with autoscaling.write set, and an autoscaling object with write set on every global secondary index: DynamoDB rejects fixed-capacity tables and indexes in a global table."
+    }
+
+    precondition {
+      condition     = local.gsi_autoscaling_valid
+      error_message = "A global_secondary_indexes autoscaling block requires autoscaling.enabled = true, or remove the block."
+    }
+
+    precondition {
+      condition     = local.stream_policy_valid
+      error_message = "The stream resource policy inputs require stream_enabled = true."
+    }
+
+    precondition {
+      condition     = local.replica_stream_valid
+      error_message = "Replicas with eventual consistency require stream_enabled = true and stream_view_type = \"NEW_AND_OLD_IMAGES\"."
+    }
   }
 }
 
-resource "aws_dynamodb_table" "autoscaled_gsi_ignore" {
-  count = var.create_table && var.autoscaling_enabled && var.ignore_changes_global_secondary_index ? 1 : 0
+resource "aws_dynamodb_table" "autoscaled" {
+  count = var.create && var.autoscaling.enabled ? 1 : 0
 
   name                        = var.name
   billing_mode                = var.billing_mode
   hash_key                    = var.hash_key
   range_key                   = var.range_key
-  read_capacity               = var.read_capacity
-  write_capacity              = var.write_capacity
+  read_capacity               = local.provisioned ? var.read_capacity : null
+  write_capacity              = local.provisioned ? var.write_capacity : null
   stream_enabled              = var.stream_enabled
   stream_view_type            = var.stream_view_type
   table_class                 = var.table_class
   deletion_protection_enabled = var.deletion_protection_enabled
   region                      = var.region
+  restore_backup_arn          = var.restore_backup_arn
   restore_date_time           = var.restore_date_time
   restore_source_name         = var.restore_source_name
   restore_source_table_arn    = var.restore_source_table_arn
   restore_to_latest_time      = var.restore_to_latest_time
 
-  ttl {
-    enabled        = var.ttl_enabled
-    attribute_name = var.ttl_attribute_name
+  dynamic "ttl" {
+    for_each = var.ttl != null ? [var.ttl] : []
+
+    content {
+      enabled        = ttl.value.enabled
+      attribute_name = ttl.value.attribute_name
+    }
   }
 
-  point_in_time_recovery {
-    enabled                 = var.point_in_time_recovery_enabled
-    recovery_period_in_days = var.point_in_time_recovery_period_in_days
+  dynamic "point_in_time_recovery" {
+    for_each = var.point_in_time_recovery != null ? [var.point_in_time_recovery] : []
+
+    content {
+      enabled                 = point_in_time_recovery.value.enabled
+      recovery_period_in_days = point_in_time_recovery.value.recovery_period_in_days
+    }
+  }
+
+  dynamic "server_side_encryption" {
+    for_each = var.server_side_encryption != null ? [var.server_side_encryption] : []
+
+    content {
+      enabled     = server_side_encryption.value.enabled
+      kms_key_arn = server_side_encryption.value.kms_key_arn
+    }
   }
 
   dynamic "attribute" {
-    for_each = var.attributes
+    for_each = local.table_attributes
 
     content {
-      name = attribute.value.name
-      type = attribute.value.type
+      name = attribute.key
+      type = attribute.value
     }
   }
 
   dynamic "local_secondary_index" {
-    for_each = var.local_secondary_indexes
+    for_each = local.local_secondary_indexes
 
     content {
       name               = local_secondary_index.value.name
       range_key          = local_secondary_index.value.range_key
       projection_type    = local_secondary_index.value.projection_type
-      non_key_attributes = lookup(local_secondary_index.value, "non_key_attributes", null)
-    }
-  }
-
-  dynamic "global_secondary_index" {
-    for_each = var.global_secondary_indexes
-
-    content {
-      name = global_secondary_index.value.name
-
-      key_schema {
-        attribute_name = global_secondary_index.value.hash_key
-        key_type       = "HASH"
-      }
-
-      dynamic "key_schema" {
-        for_each = compact([lookup(global_secondary_index.value, "range_key", null)])
-
-        content {
-          attribute_name = key_schema.value
-          key_type       = "RANGE"
-        }
-      }
-      projection_type    = global_secondary_index.value.projection_type
-      read_capacity      = lookup(global_secondary_index.value, "read_capacity", null)
-      write_capacity     = lookup(global_secondary_index.value, "write_capacity", null)
-      non_key_attributes = lookup(global_secondary_index.value, "non_key_attributes", null)
+      non_key_attributes = local_secondary_index.value.non_key_attributes
     }
   }
 
   dynamic "replica" {
-    for_each = var.replica_regions
+    for_each = var.replicas
 
     content {
-      region_name                 = replica.value.region_name
-      kms_key_arn                 = lookup(replica.value, "kms_key_arn", null)
-      propagate_tags              = lookup(replica.value, "propagate_tags", null)
-      point_in_time_recovery      = lookup(replica.value, "point_in_time_recovery", null)
-      deletion_protection_enabled = lookup(replica.value, "deletion_protection_enabled", null)
-      consistency_mode            = try(replica.value.consistency_mode, null)
+      region_name                 = replica.key
+      kms_key_arn                 = replica.value.kms_key_arn
+      propagate_tags              = replica.value.propagate_tags
+      point_in_time_recovery      = replica.value.point_in_time_recovery
+      deletion_protection_enabled = replica.value.deletion_protection_enabled
+      consistency_mode            = replica.value.consistency_mode
     }
   }
 
-  server_side_encryption {
-    enabled     = var.server_side_encryption_enabled
-    kms_key_arn = var.server_side_encryption_kms_key_arn
+  dynamic "global_table_witness" {
+    for_each = var.global_table_witness != null ? [var.global_table_witness] : []
+
+    content {
+      region_name = global_table_witness.value.region_name
+    }
+  }
+
+  dynamic "import_table" {
+    for_each = var.import_table != null ? [var.import_table] : []
+
+    content {
+      input_format           = import_table.value.input_format
+      input_compression_type = import_table.value.input_compression_type
+
+      dynamic "input_format_options" {
+        for_each = import_table.value.input_format_options != null ? [import_table.value.input_format_options] : []
+
+        content {
+          dynamic "csv" {
+            for_each = input_format_options.value.csv != null ? [input_format_options.value.csv] : []
+
+            content {
+              delimiter   = csv.value.delimiter
+              header_list = csv.value.header_list
+            }
+          }
+        }
+      }
+
+      s3_bucket_source {
+        bucket       = import_table.value.s3_bucket_source.bucket
+        bucket_owner = import_table.value.s3_bucket_source.bucket_owner
+        key_prefix   = import_table.value.s3_bucket_source.key_prefix
+      }
+    }
+  }
+
+  dynamic "on_demand_throughput" {
+    for_each = var.on_demand_throughput != null ? [var.on_demand_throughput] : []
+
+    content {
+      max_read_request_units  = on_demand_throughput.value.max_read_request_units
+      max_write_request_units = on_demand_throughput.value.max_write_request_units
+    }
+  }
+
+  dynamic "warm_throughput" {
+    for_each = var.warm_throughput != null ? [var.warm_throughput] : []
+
+    content {
+      read_units_per_second  = warm_throughput.value.read_units_per_second
+      write_units_per_second = warm_throughput.value.write_units_per_second
+    }
+  }
+
+  dynamic "timeouts" {
+    for_each = var.timeouts != null ? [var.timeouts] : []
+
+    content {
+      create = timeouts.value.create
+      update = timeouts.value.update
+      delete = timeouts.value.delete
+    }
   }
 
   tags = merge(
@@ -462,21 +381,47 @@ resource "aws_dynamodb_table" "autoscaled_gsi_ignore" {
     },
   )
 
-  timeouts {
-    create = lookup(var.timeouts, "create", null)
-    delete = lookup(var.timeouts, "delete", null)
-    update = lookup(var.timeouts, "update", null)
-  }
-
   lifecycle {
-    ignore_changes = [global_secondary_index, read_capacity, write_capacity]
+    precondition {
+      condition     = !local.provisioned || (var.read_capacity != null && var.write_capacity != null)
+      error_message = "read_capacity and write_capacity are required when billing_mode is PROVISIONED."
+    }
+
+    precondition {
+      condition     = !var.autoscaling.enabled || local.provisioned
+      error_message = "autoscaling.enabled requires billing_mode PROVISIONED."
+    }
+
+    precondition {
+      condition     = local.restore_gsi_valid
+      error_message = "global_secondary_indexes must be empty when a restore_* input is set: a restored table brings back the source table's indexes. Adopt them after the restore."
+    }
+
+    precondition {
+      condition     = local.mrsc_valid
+      error_message = "Multi-Region Strong Consistency requires either two replicas, or one replica and global_table_witness, all with consistency_mode STRONG. global_table_witness requires exactly one STRONG replica."
+    }
+
+    precondition {
+      condition     = local.replica_capacity_valid
+      error_message = "Replicas on a PROVISIONED table require autoscaling.enabled with autoscaling.write set, and an autoscaling object with write set on every global secondary index: DynamoDB rejects fixed-capacity tables and indexes in a global table."
+    }
+
+    precondition {
+      condition     = local.gsi_autoscaling_valid
+      error_message = "A global_secondary_indexes autoscaling block requires autoscaling.enabled = true, or remove the block."
+    }
+
+    precondition {
+      condition     = local.stream_policy_valid
+      error_message = "The stream resource policy inputs require stream_enabled = true."
+    }
+
+    precondition {
+      condition     = local.replica_stream_valid
+      error_message = "Replicas with eventual consistency require stream_enabled = true and stream_view_type = \"NEW_AND_OLD_IMAGES\"."
+    }
+
+    ignore_changes = [read_capacity, write_capacity]
   }
-}
-
-resource "aws_dynamodb_resource_policy" "this" {
-  count = var.create_table && var.resource_policy != null ? 1 : 0
-
-  region       = var.region
-  resource_arn = local.dynamodb_table_arn
-  policy       = replace(var.resource_policy, "__DYNAMODB_TABLE_ARN__", local.dynamodb_table_arn)
 }

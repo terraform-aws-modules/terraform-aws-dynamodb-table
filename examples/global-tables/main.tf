@@ -7,6 +7,9 @@ locals {
     Terraform   = "true"
     Environment = "staging"
   }
+
+  # The account root, taken from a key ARN, a principal that always exists, as resource policies reject principals that do not
+  account_root = "arn:aws:iam::${split(":", aws_kms_key.primary.arn)[4]}:root"
 }
 
 ################################################################################
@@ -44,40 +47,48 @@ module "dynamodb_table" {
   stream_enabled   = true
   stream_view_type = "NEW_AND_OLD_IMAGES"
 
-  server_side_encryption_enabled     = true
-  server_side_encryption_kms_key_arn = aws_kms_key.primary.arn
+  deletion_protection_enabled = false
+  server_side_encryption      = { kms_key_arn = aws_kms_key.primary.arn }
 
-  attributes = [
-    {
-      name = "id"
-      type = "N"
-    },
-    {
-      name = "title"
-      type = "S"
-    },
-    {
-      name = "age"
-      type = "N"
-    }
-  ]
+  attributes = {
+    id    = "N"
+    title = "S"
+    age   = "N"
+  }
 
-  global_secondary_indexes = [
-    {
-      name               = "TitleIndex"
-      hash_key           = "title"
-      range_key          = "age"
+  global_secondary_indexes = {
+    TitleIndex = {
+      hash_keys          = ["title"]
+      range_keys         = ["age"]
       projection_type    = "INCLUDE"
       non_key_attributes = ["id"]
     }
-  ]
+  }
 
-  replica_regions = [{
-    region_name            = "us-east-1"
-    kms_key_arn            = aws_kms_key.secondary.arn
-    propagate_tags         = true
-    point_in_time_recovery = true
-  }]
+  replicas = {
+    us-east-1 = {
+      kms_key_arn                 = aws_kms_key.secondary.arn
+      propagate_tags              = true
+      point_in_time_recovery      = true
+      deletion_protection_enabled = false
+    }
+  }
+
+  # Applied to the table and to its replica
+  resource_policy_statements = {
+    ReadItems = {
+      actions    = ["dynamodb:GetItem", "dynamodb:Query"]
+      principals = [{ type = "AWS", identifiers = [local.account_root] }]
+    }
+  }
+
+  # Applied to the stream of the table and of its replica
+  stream_resource_policy_statements = {
+    ReadStream = {
+      actions    = ["dynamodb:DescribeStream", "dynamodb:GetRecords", "dynamodb:GetShardIterator"]
+      principals = [{ type = "AWS", identifiers = [local.account_root] }]
+    }
+  }
 
   tags = local.tags
 }
