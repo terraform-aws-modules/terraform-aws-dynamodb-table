@@ -1,18 +1,23 @@
-# DynamoDB Table example
+# Global table example
 
-Configuration in this directory creates a Global AWS DynamoDB table with replicas in eu-west-1 and eu-west-2 regions.
+Creates an on-demand global table in `eu-west-1` with a replica in `us-east-1`:
+
+- replicas with eventual consistency, which require the stream with `NEW_AND_OLD_IMAGES`
+- encryption with a customer managed key in each Region
+- point-in-time recovery on the replica
+- resource policies for the table and its stream, applied to the replica as well
 
 ## Usage
 
-To run this example you need to execute:
+To run this example:
 
 ```bash
-$ terraform init
-$ terraform plan
-$ terraform apply
+terraform init
+terraform plan
+terraform apply
 ```
 
-Note that this example may create resources which can cost money (AWS Elastic IP, for example). Run `terraform destroy` when you don't need these resources.
+These examples create resources that cost money. Run `terraform destroy` when you no longer need them. Deletion protection is off in every example so that the destroy works.
 
 <!-- BEGIN_TF_DOCS -->
 ## Requirements
@@ -20,14 +25,14 @@ Note that this example may create resources which can cost money (AWS Elastic IP
 | Name | Version |
 |------|---------|
 | <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.5.7 |
-| <a name="requirement_aws"></a> [aws](#requirement\_aws) | >= 6.37 |
+| <a name="requirement_aws"></a> [aws](#requirement\_aws) | >= 6.58 |
 | <a name="requirement_random"></a> [random](#requirement\_random) | >= 2.0 |
 
 ## Providers
 
 | Name | Version |
 |------|---------|
-| <a name="provider_aws"></a> [aws](#provider\_aws) | >= 6.37 |
+| <a name="provider_aws"></a> [aws](#provider\_aws) | >= 6.58 |
 | <a name="provider_random"></a> [random](#provider\_random) | >= 2.0 |
 
 ## Modules

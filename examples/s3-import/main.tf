@@ -2,6 +2,8 @@ provider "aws" {
   region = "eu-west-1"
 }
 
+data "aws_caller_identity" "current" {}
+
 resource "random_pet" "this" {
   length = 2
 }
@@ -15,22 +17,19 @@ module "import_json_table" {
   table_class                 = "STANDARD"
   deletion_protection_enabled = false
 
-  attributes = [
-    {
-      name = "id"
-      type = "N"
-    },
-    {
-      name = "title"
-      type = "S"
-    },
-  ]
+  attributes = {
+    id    = "N"
+    title = "S"
+  }
 
   import_table = {
     input_format           = "DYNAMODB_JSON"
     input_compression_type = "NONE"
-    bucket                 = module.s3_bucket.s3_bucket_id
-    key_prefix             = "import-json-${random_pet.this.id}"
+    s3_bucket_source = {
+      bucket       = module.s3_bucket.s3_bucket_id
+      bucket_owner = data.aws_caller_identity.current.account_id
+      key_prefix   = "import-json-${random_pet.this.id}"
+    }
   }
 
   tags = {
@@ -48,25 +47,22 @@ module "import_csv_table" {
   table_class                 = "STANDARD"
   deletion_protection_enabled = false
 
-  attributes = [
-    {
-      name = "id"
-      type = "N"
-    },
-    {
-      name = "title"
-      type = "S"
-    },
-  ]
+  attributes = {
+    id    = "N"
+    title = "S"
+  }
 
   import_table = {
     input_format           = "CSV"
     input_compression_type = "NONE"
-    bucket                 = module.s3_bucket.s3_bucket_id
-    key_prefix             = "import-csv-${random_pet.this.id}"
+    s3_bucket_source = {
+      bucket     = module.s3_bucket.s3_bucket_id
+      key_prefix = "import-csv-${random_pet.this.id}"
+    }
     input_format_options = {
       csv = {
-        delimiter = ";"
+        delimiter   = ";"
+        header_list = ["id", "title"]
       }
     }
   }

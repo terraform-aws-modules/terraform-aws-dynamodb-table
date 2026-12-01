@@ -1,18 +1,20 @@
-# DynamoDB Table s3 import example
+# Import from S3 example
 
-Configuration in this directory creates an AWS DynamoDB table created from s3 imports (both json and csv examples).
+Creates an S3 bucket with two data files in `eu-west-1`, and two tables imported from them: one from uncompressed DynamoDB JSON, and one from CSV with a custom delimiter and header.
+
+The import runs only when a table is created. Tags are applied to an imported table on the second apply (provider behavior). See [Importing from S3](https://github.com/terraform-aws-modules/terraform-aws-dynamodb-table/blob/master/README.md#importing-from-s3).
 
 ## Usage
 
-To run this example you need to execute:
+To run this example:
 
 ```bash
-$ terraform init
-$ terraform plan
-$ terraform apply
+terraform init
+terraform plan
+terraform apply
 ```
 
-Note that this example may create resources which can cost money (AWS Elastic IP, for example). Run `terraform destroy` when you don't need these resources.
+These examples create resources that cost money. Run `terraform destroy` when you no longer need them. Deletion protection is off in every example so that the destroy works.
 
 <!-- BEGIN_TF_DOCS -->
 ## Requirements
@@ -20,13 +22,14 @@ Note that this example may create resources which can cost money (AWS Elastic IP
 | Name | Version |
 |------|---------|
 | <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.5.7 |
-| <a name="requirement_aws"></a> [aws](#requirement\_aws) | >= 6.37 |
+| <a name="requirement_aws"></a> [aws](#requirement\_aws) | >= 6.58 |
 | <a name="requirement_random"></a> [random](#requirement\_random) | >= 2.0 |
 
 ## Providers
 
 | Name | Version |
 |------|---------|
+| <a name="provider_aws"></a> [aws](#provider\_aws) | >= 6.58 |
 | <a name="provider_random"></a> [random](#provider\_random) | >= 2.0 |
 
 ## Modules
@@ -44,6 +47,7 @@ Note that this example may create resources which can cost money (AWS Elastic IP
 | Name | Type |
 |------|------|
 | [random_pet.this](https://registry.terraform.io/providers/hashicorp/random/latest/docs/resources/pet) | resource |
+| [aws_caller_identity.current](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/caller_identity) | data source |
 
 ## Inputs
 
